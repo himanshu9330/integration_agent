@@ -25,16 +25,19 @@ TRIM_KEYWORDS = (
     "oauth",
     "users",
     "members",
+    "organization membership",
     "accounts",
     "usage",
     "activity",
     "events",
+    "scheduled event",
     "logs",
     "pagination",
+    "page_token",
     "rate limit",
     "429",
 )
-DEFAULT_MAX_INPUT_CHARS = 40000
+DEFAULT_MAX_INPUT_CHARS = 30000
 COMMON_OPENAPI_PATHS = (
     "/openapi.json",
     "/swagger.json",
@@ -76,8 +79,37 @@ def _http_get(url: str) -> requests.Response:
         raise RuntimeError(f"Network error while fetching {url}: {exc}") from exc
 
 
+def _discover_openapi_from_llms_txt(base_url: str) -> list[str]:
+    """Probe /llms.txt along the URL's path hierarchy for OpenAPI spec URLs."""
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path_parts = [p for p in parsed.path.split("/") if p]
+    llms_urls: list[str] = []
+    for i in range(len(path_parts), -1, -1):
+        prefix = "/" + "/".join(path_parts[:i]) if i > 0 else ""
+        llms_urls.append(f"{origin}{prefix}/llms.txt")
+    found: list[str] = []
+    seen_llms: set[str] = set()
+    for lurl in llms_urls:
+        if lurl in seen_llms:
+            continue
+        seen_llms.add(lurl)
+        try:
+            resp = requests.get(lurl, headers={"User-Agent": USER_AGENT}, timeout=6)
+            if resp.status_code != 200 or "html" in resp.headers.get("Content-Type", "").lower():
+                continue
+            for match in re.findall(r"https?://[^\s\)\]>\"']+", resp.text):
+                lower = match.lower()
+                if any(ext in lower for ext in (".yaml", ".yml", ".json", "openapi", "swagger")):
+                    if match not in found:
+                        found.append(match)
+        except Exception:
+            continue
+    return found
+
+
 def _try_openapi_fallback(base_url: str, soup: BeautifulSoup) -> str | None:
-    """Try OpenAPI links found on the page and common OpenAPI paths on the same origin."""
+    """Try OpenAPI links on the page, /llms.txt references, and common OpenAPI paths."""
     parsed = urlparse(base_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     candidates: list[str] = []
@@ -86,6 +118,8 @@ def _try_openapi_fallback(base_url: str, soup: BeautifulSoup) -> str | None:
         href = str(tag["href"]).strip()
         if any(tok in href.lower() for tok in ("openapi", "swagger", "api-docs")):
             candidates.append(urljoin(base_url, href))
+
+    candidates.extend(_discover_openapi_from_llms_txt(base_url))
 
     for path in COMMON_OPENAPI_PATHS:
         candidates.append(urljoin(origin, path))
@@ -96,7 +130,7 @@ def _try_openapi_fallback(base_url: str, soup: BeautifulSoup) -> str | None:
             continue
         seen.add(candidate)
         try:
-            resp = requests.get(candidate, headers={"User-Agent": USER_AGENT}, timeout=8)
+            resp = requests.get(candidate, headers={"User-Agent": USER_AGENT}, timeout=10)
             if resp.status_code != 200:
                 continue
             summary = load_openapi(resp.content)
@@ -151,6 +185,14 @@ def fetch_docs(url: str) -> str:
         raise ValueError(
             "This page looks JavaScript-rendered. Please upload an OpenAPI file instead."
         )
+
+    # If the page has no GET endpoint paths (or advertises /llms.txt),
+    # try discovering an OpenAPI spec before falling back to HTML crawling.
+    has_get_endpoints = bool(re.search(r"\bGET\s+/[a-zA-Z0-9_{}/-]+", cleaned))
+    if "llms.txt" in cleaned.lower() or not has_get_endpoints:
+        fallback = _try_openapi_fallback(url, soup)
+        if fallback is not None:
+            return fallback
 
     pages = [cleaned]
     for sub_url in _collect_same_prefix_links(url, soup):

@@ -4,8 +4,9 @@ import base64
 import json
 import logging
 import os
+import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 import requests
@@ -391,6 +392,10 @@ class ApiClient:
             params["min_start_time"] = start.astimezone(timezone.utc).isoformat()
         if end and "max_start_time" in qparams:
             params["max_start_time"] = end.astimezone(timezone.utc).isoformat()
+        if start and "min_occurred_at" in qparams:
+            params["min_occurred_at"] = start.astimezone(timezone.utc).isoformat()
+        if end and "max_occurred_at" in qparams:
+            params["max_occurred_at"] = end.astimezone(timezone.utc).isoformat()
         raw_items = list(self.paginate(ep["path"], params=params, items_key=ep.get("response_items_key")))
         return [normalize_usage(item, mapping) for item in raw_items]
 
@@ -404,7 +409,12 @@ def main() -> None:
 
     users = client.get_users() if GENERATION_OPTIONS.get("users_retrieval", True) else []
     end = datetime.now(timezone.utc)
-    start = end.replace(hour=0, minute=0, second=0, microsecond=0)
+    extra_text = str(GENERATION_OPTIONS.get("extra_instructions") or "")
+    days_match = re.search(r"last\s+(\d+)\s+days?", extra_text, flags=re.IGNORECASE)
+    if days_match:
+        start = end - timedelta(days=int(days_match.group(1)))
+    else:
+        start = end.replace(hour=0, minute=0, second=0, microsecond=0)
     events = client.get_usage(start=start, end=end) if GENERATION_OPTIONS.get("usage_retrieval", True) else []
 
     print(

@@ -14,17 +14,24 @@ logger = logging.getLogger(__name__)
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "extract_spec.txt"
 
 
-def extract_spec(docs_text: str) -> Spec:
+def extract_spec(docs_text: str, extra_instructions: str = "") -> Spec:
     """Extract a validated Spec object from API documentation text via OpenRouter."""
     system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
-    user_prompt = f"Extract the API specification from the following documentation:\n\n{docs_text}"
+    extra_block = (
+        f"\n\nAdditional user instructions:\n{extra_instructions.strip()}"
+        if extra_instructions and extra_instructions.strip()
+        else ""
+    )
+    user_prompt = (
+        f"Extract the API specification from the following documentation:{extra_block}\n\n{docs_text}"
+    )
 
     try:
         parsed = llm.chat_json(
             system=system_prompt,
             user=user_prompt,
             temperature=0.0,
-            max_tokens=4000,
+            max_tokens=12000,
         )
         return Spec.model_validate(parsed)
     except ValidationError as exc:
@@ -40,7 +47,7 @@ def extract_spec(docs_text: str) -> Spec:
                 system=system_prompt,
                 user=retry_prompt,
                 temperature=0.0,
-                max_tokens=4000,
+                max_tokens=12000,
             )
             return Spec.model_validate(parsed_retry)
         except ValidationError as retry_exc:

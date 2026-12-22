@@ -155,6 +155,10 @@ class ScenarioResult(BaseModel):
 
     name: str
     passed: bool
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    mock_requests: list[dict[str, str]] = Field(default_factory=list)
     logs: str = ""
     detail: str = ""
     users_preview: list[dict[str, Any]] = Field(default_factory=list)

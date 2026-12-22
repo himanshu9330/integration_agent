@@ -27,16 +27,22 @@ def _format_issues(
     validation: list[CheckResult],
     sandbox: list[ScenarioResult],
 ) -> str:
-    """Build a plain-text summary of failed validation checks and sandbox scenarios."""
+    """Build a plain-text summary of failed checks, stderr tail (40 lines), and mock requests."""
     lines: list[str] = []
     for check in validation:
         if check.status == "fail":
             lines.append(f"- Validation FAIL [{check.check}]: {check.detail}")
     for scenario in sandbox:
         if not scenario.passed:
-            lines.append(f"- Sandbox FAIL [{scenario.name}]: {scenario.detail}")
-            if scenario.logs:
-                lines.append(f"  Logs:\n{scenario.logs[-1000:]}")
+            lines.append(
+                f"- Sandbox FAIL [{scenario.name}] (exit_code={scenario.exit_code}): {scenario.detail}"
+            )
+            stderr_source = scenario.stderr or scenario.logs
+            if stderr_source:
+                tail = "\n".join(stderr_source.splitlines()[-40:])
+                lines.append(f"  Stderr tail:\n{tail}")
+            if scenario.mock_requests:
+                lines.append(f"  Mock requests: {scenario.mock_requests[:20]}")
     return "\n".join(lines) if lines else "Unknown validation or sandbox failure."
 
 
@@ -44,7 +50,7 @@ def _generate_validate_sandbox(
     spec: Spec,
     options: GenerationOptions | None = None,
     progress: Callable[[str], None] | None = None,
-) -> tuple[str, Path | None, list[dict[str, Any]], bool]:
+) -> tuple[str, Path | None, list[dict[str, Any]], bool, str | None]:
     """Run generate -> validate -> sandbox with up to MAX_ATTEMPTS fix iterations."""
     code = ""
     code_path: Path | None = None
@@ -52,12 +58,23 @@ def _generate_validate_sandbox(
     issues_text = ""
 
     for attempt_num in range(1, MAX_ATTEMPTS + 1):
+        _notify(progress, f"attempt:{attempt_num}/{MAX_ATTEMPTS}")
         if attempt_num == 1:
             _notify(progress, "generate_code")
             code = generate_code(spec, options=options)
         else:
             _notify(progress, "fix_code")
+            prev_code = code
             code = fix_code(code, issues_text)
+            if code.strip() == prev_code.strip():
+                logger.warning("Auto-fix stopped early at attempt %d/%d: identical code returned.", attempt_num, MAX_ATTEMPTS)
+                return (
+                    code,
+                    code_path,
+                    attempts,
+                    False,
+                    "Auto-fix stopped early: model returned identical code twice.",
+                )
 
         code_path = save_code(code, spec.app_name)
 
@@ -73,6 +90,8 @@ def _generate_validate_sandbox(
 
         attempts.append(
             {
+                "attempt": attempt_num,
+                "path": str(code_path),
                 "validation": [c.model_dump() for c in val_results],
                 "sandbox": [s.model_dump() for s in sandbox_results],
             }
@@ -80,12 +99,12 @@ def _generate_validate_sandbox(
 
         sandbox_passed = bool(sandbox_results) and all(s.passed for s in sandbox_results)
         if not has_val_fail and sandbox_passed:
-            return code, code_path, attempts, True
+            return code, code_path, attempts, True, None
 
         issues_text = _format_issues(val_results, sandbox_results)
         logger.warning("Attempt %d/%d did not pass:\n%s", attempt_num, MAX_ATTEMPTS, issues_text)
 
-    return code, code_path, attempts, False
+    return code, code_path, attempts, False, "Validation or sandbox checks failed after 3 attempts."
 
 
 def run_pipeline(
@@ -115,16 +134,30 @@ def run_pipeline(
         trimmed_docs = trim_text(raw_docs)
 
         _notify(progress, "extract_spec")
-        spec = extract_spec(trimmed_docs)
+        spec = extract_spec(trimmed_docs, extra_instructions=opts.extra_instructions)
 
-        code, code_path, attempts, passed = _generate_validate_sandbox(spec, opts, progress)
+        if not any(spec.endpoints.values()):
+            return {
+                "spec": spec.model_dump(),
+                "code": "",
+                "path": None,
+                "attempts": [],
+                "status": "failed",
+                "error": (
+                    "No GET endpoints were found in the documentation "
+                    "(the site may be JavaScript-rendered). Please upload an OpenAPI JSON/YAML file "
+                    "or add endpoints in the Spec tab."
+                ),
+            }
+
+        code, code_path, attempts, passed, err_msg = _generate_validate_sandbox(spec, opts, progress)
         return {
             "spec": spec.model_dump(),
             "code": code,
             "path": str(code_path) if code_path else None,
             "attempts": attempts,
             "status": "sandbox_passed" if passed else "failed",
-            "error": None if passed else "Validation or sandbox checks failed after 3 attempts.",
+            "error": err_msg,
         }
     except Exception as exc:
         logger.error("Pipeline failed: %s", exc)
@@ -152,14 +185,14 @@ def regenerate_from_spec(
     try:
         opts = options if isinstance(options, GenerationOptions) else GenerationOptions.model_validate(options or {})
         spec = Spec.model_validate(spec_dict)
-        code, code_path, attempts, passed = _generate_validate_sandbox(spec, opts, progress)
+        code, code_path, attempts, passed, err_msg = _generate_validate_sandbox(spec, opts, progress)
         return {
             "spec": spec.model_dump(),
             "code": code,
             "path": str(code_path) if code_path else None,
             "attempts": attempts,
             "status": "sandbox_passed" if passed else "failed",
-            "error": None if passed else "Validation or sandbox checks failed after 3 attempts.",
+            "error": err_msg,
         }
     except Exception as exc:
         logger.error("Regeneration from spec failed: %s", exc)

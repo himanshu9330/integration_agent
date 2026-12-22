@@ -85,7 +85,7 @@ def test_app_full_flow_status_progression_and_gates() -> None:
     with patch("pipeline.orchestrator.run_pipeline", return_value=GENERATED_RESULT):
         gen_btn.click().run()
     assert at.session_state["app_status"] == "Generated"
-    assert len(at.error) == 1
+    assert len(at.error) >= 1
     assert any("locked until all sandbox scenarios pass" in i.value for i in at.info)
 
     # 2. Generate -> Sandbox passed

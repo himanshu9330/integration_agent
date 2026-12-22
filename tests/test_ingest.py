@@ -16,10 +16,11 @@ def test_fetch_docs_strips_scripts_styles_and_collapses_whitespace() -> None:
         + ("Rate limit details and pagination info. " * 20)
         + "</p></main><footer>Footer</footer></body></html>"
     )
-    mock_resp = MagicMock(text=html)
+    mock_resp = MagicMock(text=html, headers={"Content-Type": "text/html"})
     mock_resp.raise_for_status = MagicMock()
 
-    with patch("pipeline.ingest.requests.get", return_value=mock_resp) as mock_get:
+    with patch("pipeline.ingest.requests.get", return_value=mock_resp) as mock_get, \
+         patch("pipeline.ingest._try_openapi_fallback", return_value=None):
         cleaned = fetch_docs("https://example.com/docs")
 
     mock_get.assert_called_once()
@@ -57,11 +58,31 @@ def test_fetch_docs_auto_discovers_openapi_on_js_page() -> None:
     ).encode("utf-8")
     oa_resp = MagicMock(status_code=200, content=openapi_bytes)
 
-    with patch("pipeline.ingest.requests.get", side_effect=[spa_resp, oa_resp]):
+    with patch("pipeline.ingest.requests.get", side_effect=[spa_resp, MagicMock(status_code=404), MagicMock(status_code=404), oa_resp]):
         result = fetch_docs("https://example.com/docs")
 
     assert "AutoDiscovered" in result
     assert "GET /users" in result
+
+
+def test_fetch_docs_discovers_openapi_via_llms_txt_on_landing_page() -> None:
+    landing_html = "<html><body><p>Welcome to API Docs. See /llms.txt for AI index. " + ("Overview text. " * 45) + "</p></body></html>"
+    landing_resp = MagicMock(text=landing_html, headers={"Content-Type": "text/html"})
+    landing_resp.raise_for_status = MagicMock()
+
+    llms_resp = MagicMock(
+        status_code=200,
+        text="OpenAPI: https://example.com/openapi/spec.yaml",
+        headers={"Content-Type": "text/plain"},
+    )
+    oa_yaml = b"openapi: 3.0.0\ninfo:\n  title: LlmsDiscovered\npaths:\n  /members:\n    get:\n      summary: Members\n      responses:\n        '200':\n          description: OK\n"
+    oa_resp = MagicMock(status_code=200, content=oa_yaml)
+
+    with patch("pipeline.ingest.requests.get", side_effect=[landing_resp, llms_resp, MagicMock(status_code=404), oa_resp]):
+        result = fetch_docs("https://example.com/api-docs")
+
+    assert "LlmsDiscovered" in result
+    assert "GET /members" in result
 
 
 def test_load_openapi_json_and_yaml() -> None:

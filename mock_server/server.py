@@ -295,6 +295,16 @@ def get_request_log() -> dict[str, Any]:
     }
 
 
+@app.get("/__stats")
+def get_mock_stats() -> dict[str, Any]:
+    """Return total served item counts and request log for sandbox verification."""
+    return {
+        "users_served": len(_served_ids["users"]),
+        "usage_served": len(_served_ids["usage"]),
+        "requests": list(_request_log),
+    }
+
+
 @app.post("/{full_path:path}")
 async def handle_oauth_token(full_path: str) -> JSONResponse:
     """Serve OAuth2 token endpoint for client_credentials and refresh_token flows."""

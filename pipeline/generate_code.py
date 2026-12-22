@@ -51,25 +51,11 @@ def _render_from_template(spec: Spec, options: GenerationOptions) -> str:
 
 
 def generate_code(spec: Spec, options: GenerationOptions | None = None) -> str:
-    """Generate a Python API client using the tested template + optional LLM customization."""
+    """Generate a Python API client using the deterministic tested hybrid template."""
     opts = options or GenerationOptions()
     base_code = _render_from_template(spec, opts)
-
-    extra = (opts.extra_instructions or "").strip()
-    if not extra:
-        logger.info("Generated client via deterministic hybrid template for %s", spec.app_name or "app")
-        return base_code
-
-    system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
-    user_prompt = (
-        f"Apply the following user instructions to the Python client below while keeping "
-        f"all existing auth, pagination, retry, normalization, and safety rules intact.\n\n"
-        f"Extra instructions: {extra}\n\n"
-        f"Spec:\n{spec.model_dump_json(indent=2)}\n\n"
-        f"Client code:\n{base_code}"
-    )
-    raw = llm.chat(system=system_prompt, user=user_prompt, temperature=0.2, max_tokens=4096)
-    return _extract_python_code(raw)
+    logger.info("Generated client via deterministic hybrid template for %s", spec.app_name or "app")
+    return base_code
 
 
 def fix_code(code: str, issues: str) -> str:
@@ -82,7 +68,7 @@ def fix_code(code: str, issues: str) -> str:
         f"Return only code, no explanations.\n\n"
         f"Current code:\n{code}"
     )
-    raw = llm.chat(system=system_prompt, user=user_prompt, temperature=0.2, max_tokens=4096)
+    raw = llm.chat(system=system_prompt, user=user_prompt, temperature=0.2, max_tokens=12000)
     return _extract_python_code(raw)
 
 

@@ -17,6 +17,12 @@ def test_validate_catches_syntax_error() -> None:
     assert statuses["syntax"] == "fail"
 
 
+def test_validate_catches_json_as_python_and_missing_structure() -> None:
+    statuses = _status_map('{\n  "response_items_key": null\n}\n')
+    assert statuses["pyflakes"] == "fail"
+    assert statuses["structure"] == "fail"
+
+
 def test_validate_catches_forbidden_ops() -> None:
     for snippet in (
         "import subprocess\n",

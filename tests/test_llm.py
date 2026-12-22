@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from openai import APITimeoutError, AuthenticationError, RateLimitError
+from openai import APITimeoutError, APIStatusError, AuthenticationError, RateLimitError
 
 from pipeline import llm
 
@@ -70,14 +70,73 @@ def test_chat_401_no_retry_raises_clean_error() -> None:
     assert mock_client.chat.completions.create.call_count == 1
 
 
-def test_chat_empty_response_raises_llm_error() -> None:
+def test_chat_402_no_retry_raises_credit_error() -> None:
     mock_client = MagicMock()
-    mock_client.chat.completions.create.return_value = _resp("   ")
+    err_402 = APIStatusError("Payment Required", response=_http_resp(402), body={})
+    mock_client.chat.completions.create.side_effect = err_402
 
     with patch.dict(os.environ, ENV_VARS, clear=False), \
          patch("pipeline.llm._build_client", return_value=mock_client):
+        with pytest.raises(llm.LLMError, match="HTTP 402"):
+            llm.chat("sys", "usr")
+
+    assert mock_client.chat.completions.create.call_count == 1
+
+
+def test_chat_empty_response_raises_llm_error() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="   "))],
+        usage=SimpleNamespace(prompt_tokens=12, completion_tokens=0),
+    )
+
+    with patch.dict(os.environ, ENV_VARS, clear=False), \
+         patch("pipeline.llm._build_client", return_value=mock_client), \
+         patch("pipeline.llm.time.sleep", return_value=None):
         with pytest.raises(llm.LLMError, match="empty response"):
             llm.chat("sys", "usr")
+
+    assert mock_client.chat.completions.create.call_count == llm.EMPTY_RESPONSE_ATTEMPTS
+
+
+def test_chat_extracts_from_reasoning_field_when_content_empty() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content="",
+                    reasoning='Let me check.\n```json\n{"app_name": "FromReasoning"}\n```',
+                ),
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=12, completion_tokens=25),
+    )
+
+    with patch.dict(os.environ, ENV_VARS, clear=False), \
+         patch("pipeline.llm._build_client", return_value=mock_client):
+        parsed = llm.chat_json("sys", "usr")
+
+    assert parsed == {"app_name": "FromReasoning"}
+
+
+def test_chat_length_truncation_retries_with_higher_max_tokens() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = [
+        SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content=""))],
+            usage=SimpleNamespace(prompt_tokens=12, completion_tokens=100),
+        ),
+        _resp("OK"),
+    ]
+
+    with patch.dict(os.environ, ENV_VARS, clear=False), \
+         patch("pipeline.llm._build_client", return_value=mock_client):
+        out = llm.chat("sys", "usr", max_tokens=100)
+
+    assert out == "OK"
+    assert mock_client.chat.completions.create.call_args_list[1].kwargs["max_tokens"] == 200
 
 
 def test_chat_timeout_raises_llm_error_after_retries() -> None:

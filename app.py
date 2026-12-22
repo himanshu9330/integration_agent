@@ -104,8 +104,17 @@ def _render_source_tab(can_generate: bool = True) -> None:
         target_url = None if openapi_bytes is not None else (url.strip() or None)
 
         with st.status("Working...", expanded=True) as status_box:
+            attempt_label = {"val": "1/3"}
+
             def on_progress(stage: str) -> None:
-                status_box.update(label=STAGE_LABELS.get(stage, f"Running {stage}..."))
+                if stage.startswith("attempt:"):
+                    attempt_label["val"] = stage.split(":", 1)[1]
+                    return
+                base = STAGE_LABELS.get(stage, f"Running {stage}...")
+                if stage in ("generate_code", "fix_code", "validate", "sandbox"):
+                    status_box.update(label=f"Attempt {attempt_label['val']} - {base}")
+                else:
+                    status_box.update(label=base)
 
             res = orchestrator.run_pipeline(url=target_url, openapi_bytes=openapi_bytes, options=opts, progress=on_progress)
             _apply_pipeline_result(res, "Generate integration")
@@ -143,8 +152,17 @@ def _render_spec_tab() -> None:
             return
 
         with st.status("Working...", expanded=True) as status_box:
+            attempt_label = {"val": "1/3"}
+
             def on_progress(stage: str) -> None:
-                status_box.update(label=STAGE_LABELS.get(stage, f"Running {stage}..."))
+                if stage.startswith("attempt:"):
+                    attempt_label["val"] = stage.split(":", 1)[1]
+                    return
+                base = STAGE_LABELS.get(stage, f"Running {stage}...")
+                if stage in ("generate_code", "fix_code", "validate", "sandbox"):
+                    status_box.update(label=f"Attempt {attempt_label['val']} - {base}")
+                else:
+                    status_box.update(label=base)
 
             new_res = orchestrator.regenerate_from_spec(
                 edited_spec,
@@ -258,19 +276,29 @@ def _render_run_tab() -> None:
     res = st.session_state.result
     attempt = _latest_attempt()
 
-    if not res or not attempt or not attempt.get("sandbox"):
+    if not res or not attempt:
         st.info("No sandbox results yet. Run generation in the Source tab first.")
     else:
-        scenarios = attempt["sandbox"]
-        rows = [{"Scenario": s["name"], "Result": "Pass" if s["passed"] else "Fail", "Detail": s["detail"]} for s in scenarios]
-        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.caption(f"Attempts used: {len(res.get('attempts', []))}/3")
+        if res.get("status") == "failed":
+            failed_val = [c for c in attempt.get("validation", []) if c.get("status") == "fail"]
+            failed_sb = [s for s in attempt.get("sandbox", []) if not s.get("passed")]
+            if failed_val or failed_sb:
+                lines = [f"- Validation ({c['check']}): {c['detail']}" for c in failed_val]
+                lines.extend(f"- Sandbox ({s['name']}): {s['detail']}" for s in failed_sb)
+                st.error("Last attempt failures:\n" + "\n".join(lines))
 
-        normal = next((s for s in scenarios if s.get("name") == "normal"), scenarios[0])
-        _render_preview_tables(normal.get("users_preview", []), normal.get("usage_preview", []))
+        scenarios = attempt.get("sandbox", [])
+        if scenarios:
+            rows = [{"Scenario": s["name"], "Result": "Pass" if s["passed"] else "Fail", "Detail": s["detail"]} for s in scenarios]
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
-        for s in scenarios:
-            with st.expander(f"Logs: {s['name']}"):
-                st.text(s.get("logs") or "No logs captured.")
+            normal = next((s for s in scenarios if s.get("name") == "normal"), scenarios[0])
+            _render_preview_tables(normal.get("users_preview", []), normal.get("usage_preview", []))
+
+            for s in scenarios:
+                with st.expander(f"Logs: {s['name']}"):
+                    st.text(s.get("logs") or "No logs captured.")
 
         _render_production_block(res)
 
@@ -290,9 +318,9 @@ def main() -> None:
     st.title("AI Integration Builder")
     st.write("Generate, validate, and test API client integrations from docs or OpenAPI specs.")
     model_name = os.environ.get("OPENROUTER_MODEL", "").strip() or "Not configured"
-    st.caption(f"Model: {model_name} | Status: {st.session_state.app_status}")
-
     conn_ok, conn_msg = st.session_state.llm_connection
+    st.caption(f"Model: {model_name} | LLM: {conn_msg} | Status: {st.session_state.app_status}")
+
     if not conn_ok:
         st.error(conn_msg)
 

@@ -37,7 +37,7 @@ def _is_secret_like(value: str) -> bool:
     """Return True if a string literal looks like a hardcoded token or Bearer credential."""
     if re.match(r"^Bearer\s+\S+$", value, flags=re.IGNORECASE):
         return True
-    if len(value) >= 24 and " " not in value and not value.startswith(("http://", "https://", "/")):
+    if re.fullmatch(r"[A-Za-z0-9_+/=-]{24,}", value):
         has_alpha = any(c.isalpha() for c in value)
         has_digit = any(c.isdigit() for c in value)
         if has_alpha and has_digit:
@@ -202,7 +202,7 @@ def validate(code: str, spec: Spec) -> list[CheckResult]:
         )
     )
 
-    # 6. pyflakes warnings
+    # 6. pyflakes warnings (undefined names are fatal)
     if pyflakes_api is None:
         results.append(
             CheckResult(
@@ -214,15 +214,30 @@ def validate(code: str, spec: Spec) -> list[CheckResult]:
     else:
         reporter = _PyflakesReporter()
         pyflakes_api.check(code, "<generated>", reporter=reporter)
+        has_undefined = any("undefined name" in m for m in reporter.messages)
         results.append(
             CheckResult(
                 check="pyflakes",
-                status="warn" if reporter.messages else "pass",
+                status="fail" if has_undefined else ("warn" if reporter.messages else "pass"),
                 detail="; ".join(reporter.messages) if reporter.messages else "No pyflakes warnings.",
             )
         )
 
-    # 7. Presence checks: retry, pagination, logging
+    # 7. Structure & presence checks: ApiClient/main, retry, pagination, logging
+    missing_structure: list[str] = []
+    if "class ApiClient" not in code:
+        missing_structure.append("class ApiClient")
+    if "def main" not in code:
+        missing_structure.append("def main")
+    if missing_structure:
+        results.append(
+            CheckResult(
+                check="structure",
+                status="fail",
+                detail=f"Generated file is not a complete client (missing: {', '.join(missing_structure)}).",
+            )
+        )
+
     lower_code = code.lower()
     missing: list[str] = []
     if not ("429" in code and ("retry-after" in lower_code or "backoff" in lower_code or "sleep" in lower_code)):

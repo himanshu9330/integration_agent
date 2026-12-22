@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,43 @@ MOCK_BASE_URL = "http://localhost:8001"
 MOCK_API_TOKEN = "test-token"
 SCENARIOS = ("normal", "rate_limit", "server_error")
 TIMEOUT_SECONDS = 30
+MOCK_SERVER_SCRIPT = Path(__file__).resolve().parent.parent / "mock_server" / "server.py"
+_started_mock_proc: subprocess.Popen[bytes] | None = None
+
+
+def ensure_mock_server(base_url: str = MOCK_BASE_URL) -> tuple[bool, str]:
+    """Verify the mock server is reachable; start it in the background if localhost is down."""
+    global _started_mock_proc
+    try:
+        resp = requests.get(f"{base_url}/__stats", timeout=2)
+        if resp.status_code == 200:
+            return True, "Mock server is running."
+    except requests.RequestException:
+        pass
+
+    if "localhost:8001" not in base_url and "127.0.0.1:8001" not in base_url:
+        return False, f"Mock server is not running at {base_url}"
+
+    logger.info("Mock server not detected at %s; starting background process...", base_url)
+    try:
+        _started_mock_proc = subprocess.Popen(
+            [sys.executable, str(MOCK_SERVER_SCRIPT)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        return False, f"Mock server is not running and failed to start: {exc}"
+
+    for _ in range(25):
+        try:
+            resp = requests.get(f"{base_url}/__stats", timeout=1)
+            if resp.status_code == 200:
+                logger.info("Background mock server started and ready at %s", base_url)
+                return True, "Mock server started."
+        except requests.RequestException:
+            time.sleep(0.25)
+
+    return False, f"Mock server is not running at {base_url} (startup timed out)."
 
 
 def _configure_mock_server(base_url: str, spec: Spec) -> None:
@@ -32,11 +70,29 @@ def _reset_mock_server(base_url: str) -> None:
     resp.raise_for_status()
 
 
-def _fetch_mock_requests(base_url: str) -> dict[str, Any]:
-    """Fetch recorded API requests and served counts from the mock server."""
+def _fetch_mock_stats(base_url: str) -> dict[str, Any]:
+    """Fetch served counts and recorded API requests from /__stats (fallback /__requests)."""
+    try:
+        resp = requests.get(f"{base_url}/__stats", timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+            return {
+                "users_served": data.get("users_served", 0),
+                "usage_served": data.get("usage_served", 0),
+                "requests": data.get("requests", []),
+            }
+    except requests.RequestException:
+        pass
+
     resp = requests.get(f"{base_url}/__requests", timeout=5)
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    served = data.get("served") or {}
+    return {
+        "users_served": served.get("users", 0),
+        "usage_served": served.get("usage", 0),
+        "requests": data.get("requests", []),
+    }
 
 
 def _logs_show_retry(logs: str) -> bool:
@@ -89,8 +145,12 @@ def run_in_sandbox(
     """Run generated client script against the spec-driven mock server across 3 scenarios."""
     script_path = Path(code_path)
     opts = options or GenerationOptions()
-    results: list[ScenarioResult] = []
 
+    ok, msg = ensure_mock_server(base_url)
+    if not ok:
+        raise RuntimeError(msg)
+
+    results: list[ScenarioResult] = []
     if spec is not None:
         try:
             _configure_mock_server(base_url, spec)
@@ -99,7 +159,6 @@ def run_in_sandbox(
                 ScenarioResult(
                     name=scenario,
                     passed=False,
-                    logs="",
                     detail=f"Failed to configure mock server at {base_url}: {exc}",
                 )
                 for scenario in SCENARIOS
@@ -113,7 +172,6 @@ def run_in_sandbox(
                 ScenarioResult(
                     name=scenario,
                     passed=False,
-                    logs="",
                     detail=f"Failed to reset mock server at {base_url}: {exc}",
                 )
             )
@@ -139,6 +197,9 @@ def run_in_sandbox(
                 ScenarioResult(
                     name=scenario,
                     passed=False,
+                    exit_code=-1,
+                    stdout=stdout,
+                    stderr=stderr,
                     logs=combined,
                     detail=f"Timed out after {timeout_seconds}s (process killed).",
                 )
@@ -148,6 +209,7 @@ def run_in_sandbox(
         combined_logs = f"{stdout}\n{stderr}".strip()
         failures: list[str] = []
         parsed = _parse_client_output(stdout)
+        recorded: list[dict[str, str]] = []
 
         if returncode != 0:
             failures.append(f"Non-zero exit code: {returncode}")
@@ -156,9 +218,11 @@ def run_in_sandbox(
             failures.append("Logs did not show retry handling")
 
         try:
-            mock_info = _fetch_mock_requests(base_url)
-            recorded = mock_info.get("requests", [])
-            served = mock_info.get("served", {})
+            stats = _fetch_mock_stats(base_url)
+            recorded = stats.get("requests", [])
+            users_served = stats.get("users_served", 0)
+            usage_served = stats.get("usage_served", 0)
+
             if not recorded:
                 failures.append("No API requests were recorded by mock server")
             else:
@@ -173,17 +237,15 @@ def run_in_sandbox(
                 failures.append("Client did not print valid JSON summary")
             else:
                 if opts.users_retrieval and spec and spec.endpoints.get("list_users"):
-                    expected_u = served.get("users", 0)
-                    got_u = parsed.get("users_count")
-                    if expected_u and got_u != expected_u:
-                        failures.append(f"Users count mismatch: client={got_u}, mock_served={expected_u}")
+                    got_u = parsed.get("users_count") if "users_count" in parsed else parsed.get("users")
+                    if users_served and got_u != users_served:
+                        failures.append(f"Users count mismatch: client={got_u}, mock_served={users_served}")
                 if opts.usage_retrieval and spec and spec.endpoints.get("list_usage"):
-                    expected_e = served.get("usage", 0)
-                    got_e = parsed.get("events_count")
-                    if expected_e and got_e != expected_e:
-                        failures.append(f"Usage count mismatch: client={got_e}, mock_served={expected_e}")
+                    got_e = parsed.get("events_count") if "events_count" in parsed else parsed.get("usage_events")
+                    if usage_served and got_e != usage_served:
+                        failures.append(f"Usage count mismatch: client={got_e}, mock_served={usage_served}")
         except requests.RequestException as exc:
-            failures.append(f"Failed to verify mock server request log: {exc}")
+            failures.append(f"Failed to verify mock server stats: {exc}")
 
         passed = len(failures) == 0
         detail = "All scenario checks passed." if passed else "; ".join(failures)
@@ -192,6 +254,10 @@ def run_in_sandbox(
             ScenarioResult(
                 name=scenario,
                 passed=passed,
+                exit_code=returncode,
+                stdout=stdout,
+                stderr=stderr,
+                mock_requests=recorded,
                 logs=combined_logs,
                 detail=detail,
                 users_preview=(parsed or {}).get("users_preview", [])[:5],
